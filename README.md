@@ -8,6 +8,8 @@
 
 </div>
 
+## Changes: support for FFV1.
+
 ## What is this?
 
 A single ComfyUI custom node for upscaling videos with SeedVR2. It processes the video in overlapping windows, saves each finished window to disk, then blends the overlaps into one smooth final MP4. Finished windows are checkpointed, so an unfinished run can resume after an interruption or failure.
