@@ -17,7 +17,7 @@ import torch
 LOG = logging.getLogger("SeedVR2LongVideoStream")
 CHECKPOINT_VERSION = 1
 _MANIFEST_NAME = "manifest.json"
-_SEGMENT_RE = re.compile(r"^segment_\d{7}\.mp4$")
+_SEGMENT_RE = re.compile(r"^segment_\d{7}\.(?:mp4|mkv)$")
 _PENDING_RE = re.compile(r"^pending_\d{7}\.npy$")
 
 
