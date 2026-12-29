@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -79,6 +80,37 @@ def blend_predictions(prev_tail: torch.Tensor, cur_head: torch.Tensor, overlap: 
     return prev_tail.float().mul(w_prev).add_(cur_head.float().mul(1.0 - w_prev))
 
 
+def _container_ext(encoder: str) -> str:
+    """FFV1 goes into Matroska; the H.264 encoders keep MP4."""
+    return "mkv" if encoder == "ffv1" else "mp4"
+
+
+def _decode_filter(path: Path, ffmpeg_exe: str) -> list[str]:
+    """Output params that convert the source to RGB with its own color matrix.
+
+    Untagged sources are treated as BT.709 when HD (height >= 720), else BT.601.
+    RGB sources (such as this node's FFV1 output) are unaffected by the matrix.
+    """
+    probe = subprocess.run(
+        [ffmpeg_exe, "-hide_banner", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+         "-vf", "showinfo", "-f", "null", "-"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    space = re.search(r"color_space:(\S+)", probe.stderr)
+    size = re.search(r" s:(\d+)x(\d+)", probe.stderr)
+    name = space.group(1) if space else "unknown"
+    if name == "bt709":
+        matrix = "bt709"
+    elif name in ("smpte170m", "bt470bg"):
+        matrix = "bt601"
+    elif name.startswith("bt2020"):
+        matrix = "bt2020"
+    else:
+        matrix = "bt709" if size and int(size.group(2)) >= 720 else "bt601"
+    return ["-vf", f"scale=in_color_matrix={matrix}:flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24"]
+
+
 def _find_ffmpeg(encoder: str) -> str:
     candidates = [os.environ.get("SEEDVR2_FFMPEG", "").strip().strip('"'), shutil.which("ffmpeg") or ""]
     try:
@@ -93,26 +125,39 @@ def _find_ffmpeg(encoder: str) -> str:
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode == 0 and encoder in result.stdout:
             return candidate
-    raise RuntimeError(f"No FFmpeg with encoder '{encoder}' was found. Set SEEDVR2_FFMPEG or choose libx264.")
+    raise RuntimeError(f"No FFmpeg with encoder '{encoder}' was found. Set SEEDVR2_FFMPEG or choose another encoder.")
 
 
 def _encoder_args(encoder: str, crf: int) -> list[str]:
+    tags = "color_primaries=bt709:color_trc=bt709"
+    if encoder == "ffv1":
+        # RGB in, RGB stored: no matrix conversion or chroma subsampling. CRF does not apply.
+        return ["-vf", f"format=bgr0,setparams=range=pc:{tags}",
+                "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-g", "1",
+                "-slices", "16", "-slicecrc", "1", "-pix_fmt", "bgr0",
+                "-color_range", "pc", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    # Convert with the same BT.709 matrix that the stream is tagged with.
+    video_filter = ["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,"
+                           f"format=yuv420p,setparams=range=tv:{tags}:colorspace=bt709"]
+    color = ["-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+        codec = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
+    else:
+        codec = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf)]
+    return [*video_filter, *codec, "-pix_fmt", "yuv420p", *color]
 
 
 def _encode_segment(path: Path, frames, width: int, height: int, fps: Fraction, encoder: str, crf: int,
                     ffmpeg_exe: str, log_path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial.mp4")
+    partial = path.with_name(f"{path.name}.partial{path.suffix}")
     partial.unlink(missing_ok=True)
     args = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", f"{width}x{height}",
             "-framerate", f"{fps.numerator}/{fps.denominator}", "-i", "pipe:0", "-an",
             *_encoder_args(encoder, crf), "-r", f"{fps.numerator}/{fps.denominator}",
-            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-            "-movflags", "+faststart", "-f", "mp4", str(partial)]
+            *(["-f", "matroska"] if encoder == "ffv1" else ["-movflags", "+faststart", "-f", "mp4"]),
+            str(partial)]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     written = 0
     with open(log_path, "wb") as ffmpeg_log:
@@ -265,11 +310,12 @@ def _video_from_path(path: Path):
     raise RuntimeError("This ComfyUI build does not expose the native file-backed VideoFromFile type.")
 
 
-def _decode_video_frames(path: Path, expected: int, width: int, height: int) -> torch.Tensor:
+def _decode_video_frames(path: Path, expected: int, width: int, height: int, ffmpeg_exe: str) -> torch.Tensor:
     import imageio_ffmpeg
     LOG.warning("SeedVR2 Long Video: IMAGE output is connected; materializing all %d output frames as float32 RAM tensor. Use the VIDEO output to stay disk-backed.", expected)
     frames = torch.empty((expected, height, width, 3), dtype=torch.float32)
-    reader = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24")
+    reader = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24",
+                                        output_params=_decode_filter(path, ffmpeg_exe))
     try:
         next(reader)
         count = 0
@@ -323,8 +369,9 @@ class SeedVR2LongVideoStream:
                                    "tooltip": "Used for IMAGE/VHS frame batches. Native VIDEO uses its probed FPS."}),
                 "inner_overlap": ("INT", {"default": 3, "min": 0, "max": 64,
                                            "tooltip": "Native SeedVR2 latent frames blended between internal VRAM chunks."}),
-                "encoder": (["libx264", "h264_nvenc"], {"default": "libx264"}),
-                "crf": ("INT", {"default": 16, "min": 0, "max": 51}),
+                "encoder": (["ffv1", "libx264", "h264_nvenc"], {"default": "ffv1",
+                             "tooltip": "ffv1: lossless RGB in MKV (large files). libx264 / h264_nvenc: lossy H.264 in MP4."}),
+                "crf": ("INT", {"default": 16, "min": 0, "max": 51, "tooltip": "H.264 only; ignored by ffv1."}),
                 "filename_prefix": ("STRING", {"default": "video/SeedVR2LongVideo"}),
             },
             "optional": {
@@ -361,11 +408,13 @@ class SeedVR2LongVideoStream:
         if audio is not None and images is None and video is not None:
             LOG.info("SeedVR2 Long Video: using the original audio of the connected VIDEO; AUDIO input ignored.")
 
+        ext = _container_ext(encoder)
+
         output_root = Path(folder_paths.get_output_directory()).resolve()
         full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, str(output_root))
         out_dir = Path(full_folder)
         out_dir.mkdir(parents=True, exist_ok=True)
-        destination = out_dir / f"{stem}_{counter:05}.mp4"
+        destination = out_dir / f"{stem}_{counter:05}.{ext}"
         work_parent = output_root / "_seedvr2_longvideo_work"
         work_parent.mkdir(parents=True, exist_ok=True)
         ffmpeg_exe = _find_ffmpeg(encoder)
@@ -391,7 +440,10 @@ class SeedVR2LongVideoStream:
             nonlocal written
             if frames.shape[0] == 0:
                 return
-            segment = work / f"segment_{len(segment_paths):07d}.mp4"
+            if encoder != "ffv1" and (out_width % 2 or out_height % 2):
+                raise ValueError(f"{encoder} cannot encode the odd size {out_width}x{out_height} as yuv420p. "
+                                 "Change multiplier or choose ffv1.")
+            segment = work / f"segment_{len(segment_paths):07d}.{ext}"
             n = _encode_segment(segment, _frames_to_bytes(frames), out_width, out_height, output_fps, encoder,
                                 int(crf), ffmpeg_exe, work / "ffmpeg_encode.log")
             segment_paths.append(segment)
@@ -514,7 +566,8 @@ class SeedVR2LongVideoStream:
                     work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{uuid.uuid4().hex[:12]}_", dir=work_parent)))
                 if video is not None:
                     import imageio_ffmpeg
-                    reader = imageio_ffmpeg.read_frames(str(video_source), pix_fmt="rgb24")
+                    reader = imageio_ffmpeg.read_frames(str(video_source), pix_fmt="rgb24",
+                                                        output_params=_decode_filter(video_source, ffmpeg_exe))
                     try:
                         meta = next(reader)
                         width, height = map(int, meta["size"])
@@ -633,11 +686,6 @@ class SeedVR2LongVideoStream:
                         pbar = comfy.utils.ProgressBar(total_estimate)
                     if pbar is not None and written:
                         pbar.update_absolute(written, total_estimate)
-                    if audio is not None:
-                        wav_path = work / "connected_audio.wav"
-                        _write_wav(audio, wav_path)
-                        source_for_audio = wav_path
-                        audio_encode_from_wav = True
                     LOG.info("SeedVR2 Long Video: IMAGE batch=%s %dx%d, widget fps=%s; window=%d overlap=%d encoder=%s",
                              tuple(frames_all.shape), width, height, output_fps, window_frames, overlap_frames, encoder)
                     step = window_frames - overlap_frames
@@ -682,7 +730,7 @@ class SeedVR2LongVideoStream:
                                 emit(result[overlap_frames:window_frames - overlap_frames])
                                 pending = result[-overlap_frames:].clone()
                         del result
-                        if pending is None and not final_window:
+                        if overlap_frames > 0 and pending is None and not final_window:
                             raise RuntimeError("Overlap state was lost before the end of the IMAGE stream.")
                         if checkpoint is not None:
                             checkpoint.commit(windows_processed=windows_processed, written=written,
@@ -691,6 +739,12 @@ class SeedVR2LongVideoStream:
                     if pending is not None:
                         emit(pending)
                         pending = None
+                    # Written after the last checkpoint commit, which deletes files it does not track.
+                    if audio is not None:
+                        wav_path = work / "connected_audio.wav"
+                        _write_wav(audio, wav_path)
+                        source_for_audio = wav_path
+                        audio_encode_from_wav = True
 
                 if not segment_paths or written == 0:
                     raise RuntimeError("No frames were produced.")
@@ -699,27 +753,37 @@ class SeedVR2LongVideoStream:
                 if video is not None and abs(written - total_estimate) > 0:
                     LOG.warning("SeedVR2 Long Video: decoded %d frames, metadata estimate was %d; output follows actual decoded frames.", written, total_estimate)
 
-                partial_final = work / "final.partial.mp4"
+                partial_final = work / f"final.partial.{ext}"
                 playlist = work / "concat.txt"
-                playlist.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in segment_paths) + "\n", encoding="utf-8")
+                quoted = (p.resolve().as_posix().replace("'", "'\\''") for p in segment_paths)
+                playlist.write_text("\n".join(f"file '{p}'" for p in quoted) + "\n", encoding="utf-8")
                 common = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
                           "-i", str(playlist)]
                 if source_for_audio is not None:
-                    common += ["-i", str(source_for_audio), "-map", "0:v:0", "-map", "1:a:0"]
+                    common += ["-i", str(source_for_audio), "-map", "0:v:0", "-map", "1:a:0?"]
                     if audio_encode_from_wav:
-                        audio_args = ["-c:a", "aac", "-b:a", "192k"]
+                        audio_args = ["-c:a", "flac"] if encoder == "ffv1" else ["-c:a", "aac", "-b:a", "192k"]
                     else:
                         audio_args = ["-c:a", "copy"]
                 else:
                     common += ["-map", "0:v:0"]
                     audio_args = ["-an"]
-                mux_base = [*common, "-c:v", "copy", *audio_args, "-movflags", "+faststart", str(partial_final)]
+                if encoder == "ffv1":
+                    # Matroska stores milliseconds; recompute timestamps so rounding does not add up across segments.
+                    video_args = ["-c:v", "copy", "-bsf:v",
+                                  f"setts=ts=round(N*{output_fps.denominator}/{output_fps.numerator}/TB)"]
+                    container_args = []
+                else:
+                    video_args = ["-c:v", "copy"]
+                    container_args = ["-movflags", "+faststart"]
+                mux_base = [*common, *video_args, *audio_args, *container_args, str(partial_final)]
                 mux_log = work / "ffmpeg_mux.log"
                 result = subprocess.run(mux_base, capture_output=True, text=True,
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if result.returncode != 0 and source_for_audio is not None and not audio_encode_from_wav:
-                    LOG.warning("SeedVR2 Long Video: audio stream-copy rejected; retrying AAC 192k for MP4 compatibility.")
-                    mux_base = [*common, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial_final)]
+                    fallback = ["-c:a", "flac"] if encoder == "ffv1" else ["-c:a", "aac", "-b:a", "192k"]
+                    LOG.warning("SeedVR2 Long Video: audio stream-copy rejected; re-encoding audio as %s.", fallback[1])
+                    mux_base = [*common, *video_args, *fallback, *container_args, str(partial_final)]
                     result = subprocess.run(mux_base, capture_output=True, text=True,
                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if result.returncode != 0 or not partial_final.is_file() or partial_final.stat().st_size <= 0:
@@ -737,9 +801,10 @@ class SeedVR2LongVideoStream:
         elapsed = time.monotonic() - started
         resumed_note = f" ({resumed_windows} resumed)" if resumed_windows else ""
         summary = (f"{written} frames, {out_width}x{out_height}, {windows_processed} windows{resumed_note}, "
-                   f"{len(segment_paths)} segments, {elapsed:.1f}s, encoder={encoder}, crf={crf}")
+                   f"{len(segment_paths)} segments, {elapsed:.1f}s, encoder={encoder}, "
+                   f"{'lossless' if encoder == 'ffv1' else f'crf={crf}'}")
         LOG.info("SeedVR2 Long Video complete: %s -> %s", summary, destination)
         video_output = _video_from_path(destination)
-        images_output = _decode_video_frames(destination, written, out_width, out_height) if _output_requested(prompt, unique_id, 1) else None
+        images_output = _decode_video_frames(destination, written, out_width, out_height, ffmpeg_exe) if _output_requested(prompt, unique_id, 1) else None
         audio_output = _decode_audio_payload(destination, ffmpeg_exe) if _output_requested(prompt, unique_id, 2) else None
         return (video_output, images_output, audio_output, str(destination), summary)
