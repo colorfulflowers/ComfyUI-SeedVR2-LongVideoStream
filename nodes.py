@@ -384,13 +384,18 @@ class SeedVR2LongVideoStream:
                 "tile_overlap": ("INT", {"default": 128, "min": 0, "max": 4096, "step": 32}),
                 "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4}),
                 "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4}),
+                "batch_mode": (["auto", "manual"], {"default": "auto",
+                               "tooltip": "auto: ComfyUI picks frames per internal chunk from free VRAM on the first window. manual: use batch_size."}),
+                "batch_size": ("INT", {"default": 21, "min": 5, "max": 1025, "step": 4,
+                               "tooltip": "Pixel frames per internal chunk (4n+1), used only when batch_mode is manual. Larger needs more VRAM; values of window_frames or more mean no split."}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     def upscale(self, model, vae, multiplier, window_frames, overlap_frames, seed, color_correction_method,
                 fps, inner_overlap, encoder, crf, filename_prefix, resume=True, video=None, images=None, audio=None,
-                tile_size=512, tile_overlap=128, temporal_size=64, temporal_overlap=8, prompt=None, unique_id=None):
+                tile_size=512, tile_overlap=128, temporal_size=64, temporal_overlap=8, batch_mode="auto", batch_size=21,
+                prompt=None, unique_id=None):
         if video is None and images is None:
             raise ValueError("Connect either a native VIDEO or VHS-processed IMAGE frames.")
         if window_frames < 5 or (window_frames - 1) % 4 != 0:
@@ -399,6 +404,8 @@ class SeedVR2LongVideoStream:
             raise ValueError("overlap_frames must be a non-negative multiple of 4 for 4n+1 alignment.")
         if overlap_frames != 0 and overlap_frames * 2 > window_frames:
             raise ValueError("overlap_frames must be zero or at most half of window_frames, so a non-final window keeps new frames.")
+        if batch_mode == "manual" and (batch_size < 5 or (batch_size - 1) % 4 != 0):
+            raise ValueError(f"batch_size={batch_size} must be 4n+1 (5, 9, 13, 17, 21, ...).")
         if tile_overlap >= tile_size:
             raise ValueError("tile_overlap must be smaller than tile_size.")
         if temporal_overlap >= temporal_size:
@@ -428,7 +435,7 @@ class SeedVR2LongVideoStream:
         out_width = out_height = None
         source_for_audio = None
         audio_encode_from_wav = False
-        inner_chunk_frames = None
+        inner_chunk_frames = int(batch_size) if batch_mode == "manual" else None
         checkpoint = None
 
         from nodes import KSampler, VAEDecodeTiled, VAEEncodeTiled
@@ -531,6 +538,9 @@ class SeedVR2LongVideoStream:
                         "temporal_overlap": int(temporal_overlap),
                     },
                 }
+                # Added only for manual, so checkpoints made in auto mode still match.
+                if batch_mode == "manual":
+                    config["params"]["batch_size"] = int(batch_size)
                 checkpoint_key = stable_digest(config)
                 slot_key = stable_digest({
                     "version": CHECKPOINT_VERSION,
@@ -801,6 +811,7 @@ class SeedVR2LongVideoStream:
         elapsed = time.monotonic() - started
         resumed_note = f" ({resumed_windows} resumed)" if resumed_windows else ""
         summary = (f"{written} frames, {out_width}x{out_height}, {windows_processed} windows{resumed_note}, "
+                   f"batch={batch_mode}:{inner_chunk_frames}, "
                    f"{len(segment_paths)} segments, {elapsed:.1f}s, encoder={encoder}, "
                    f"{'lossless' if encoder == 'ffv1' else f'crf={crf}'}")
         LOG.info("SeedVR2 Long Video complete: %s -> %s", summary, destination)
